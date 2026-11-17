@@ -3270,6 +3270,236 @@ SITE.addMatoNav = () => {
 };
 })();
 </script>
+<script>/* ================= KUNLIK HOLAT: zakazlar bo'yicha mato va tayyor mahsulot kamomadi (matritsa) ================= */
+(function(){
+const SITE = window.SITE;
+const HS = SITE.hs = { sub: pref.get("hs_sub","umumiy"), q:"", onlyKam: pref.get("hs_kam","1")==="1", arch:false, sort: pref.get("hs_sort","kam"), data:null, at:0, busy:false, err:"" };
+const SUBS = [["umumiy","Umumiy holat"],["mato","Mato: kam / ortiq"],["tayyor","Tayyor mahsulot: kam"]];
+const MST = ["mato_in","mato_out","mato_brak"];
+const numIn = v => { const n=Number(String(v??"").replace(",",".").replace(/\s/g,"")); return isFinite(n)?n:0 };
+const kg = v => { const n=Math.round((Number(v)||0)*10)/10; return n.toLocaleString("ru-RU",{maximumFractionDigits:1}).replace(/ | /g," ") };
+const r1 = v => Math.round((Number(v)||0)*10)/10;
+const DEF_T = "30/1 KARDE SUPREM";
+const tDef = t => String(t||"").trim() || DEF_T;
+const enN = e => { const s=String(e??"").trim().replace(",","."); if (!s) return ""; const n=Number(s); if (isFinite(n)) return String(n<3 ? Math.round(n*100) : Math.round(n*100)/100); return s.toUpperCase().replace(/\s+/g," ") };
+const pct = (a,b) => b>0 ? Math.round(a/b*100) : 0;
+SITE.holatOk = () => SITE.can("zakazlar") || SITE.can("mato") || SITE.can("sklad");
+const matoOk = () => SITE.can("mato");
+
+/* ---------- data: hamma sklad va mato harakatlari, sahifalab ---------- */
+async function load(){
+  if (HS.busy) return; HS.busy=true; HS.err="";
+  const mato=new Map(), sklad=new Map();
+  const push=(m,oid,d)=>{ if (!m.has(oid)) m.set(oid,[]); m.get(oid).push(d) };
+  try{
+    if (SITE.sb){
+      const page = async (stages, cols, cb) => { let from=0;
+        for(;;){ const {data,error}=await SITE.sb.from("moves").select(cols).in("data->>stage",stages).order("id").range(from,from+999); if (error) throw error;
+          for (const r of (data||[])) cb(r); if (!data || data.length<1000) break; from+=1000 } };
+      const jobs=[ page(["sklad"], "id,order_id,date:data->>date,items:data->items", r=>push(sklad,r.order_id,{stage:"sklad",date:r.date||"",items:r.items||[]})) ];
+      if (matoOk()) jobs.push(page(MST, "id,order_id,data", r=>push(mato,r.order_id,r.data||{})));
+      await Promise.all(jobs);
+    } else {
+      for (const o of S.orders.values()){ if (o.archived) continue;
+        const snap=await S.db.collection(`orders/${o.id}/moves`).get();
+        for (const d of snap.docs){ const m=d.data(); if (m.stage==="sklad") push(sklad,o.id,m); else if (MST.includes(m.stage)) push(mato,o.id,m) } }
+    }
+    HS.data={mato,sklad}; HS.at=Date.now();
+  }catch(e){ HS.err=dbErr(e) }
+  HS.busy=false; if (S.view==="holat") render();
+}
+SITE.holatLoad = load;
+
+/* ---------- hisob ---------- */
+function shown(o){ if (o.archived && !HS.arch) return false; const q=HS.q.trim().toLowerCase();
+  return !q || [o.code,o.brand,o.customer,...(o.models||[])].join(" ").toLowerCase().includes(q) }
+function matoOf(o){
+  if (!(o.mato||[]).length || !SITE.matoBalance) return null;
+  const moves=HS.data.mato.get(o.id)||[]; const {list}=SITE.matoBalance(o, moves);
+  const cols=new Map(), rows=new Map();
+  for (const x of list){ if (!(x.kerak>0) && !(x.sof>0.05)) continue;
+    const ck=tDef(x.t)+"|"+enN(x.en); if (!cols.has(ck)) cols.set(ck,{t:tDef(x.t),en:enN(x.en)});
+    const rk=normColour(x.c)||"(rangsiz)"; if (!rows.has(rk)) rows.set(rk,new Map());
+    const R=rows.get(rk); const c=R.get(ck)||{need:0,have:0}; c.need+=x.kerak; c.have+=x.sof; R.set(ck,c) }
+  let need=0, have=0, kam=0, ort=0;
+  for (const R of rows.values()) for (const c of R.values()){ need+=c.need; have+=c.have; const d=c.have-c.need; if (d<-0.05) kam+=-d; else if (d>0.05) ort+=d }
+  const today=todayISO(); let bugun=0;
+  for (const m of moves) if (m.stage==="mato_in" && m.date===today) for (const it of (m.items||[])) bugun+=numIn(it.kg);
+  const colList=[...cols.entries()].sort((a,b)=>a[1].t.localeCompare(b[1].t)||String(a[1].en).localeCompare(String(b[1].en),undefined,{numeric:true}));
+  return {cols:colList, rows:[...rows.entries()].sort((a,b)=>a[0].localeCompare(b[0])), need, have, kam, ort, bugun};
+}
+function tayyorOf(o){
+  if (o.matoOnly) return null;
+  const moves=HS.data.sklad.get(o.id)||[]; const {list}=compute(o, moves);
+  const L=list.filter(x=>x.zakaz>0 || x.sklad>0); if (!L.some(x=>x.zakaz>0)) return null;
+  const sizes=[...new Set(L.map(x=>x.s))].sort(cmpSize);
+  const rows=new Map();
+  for (const x of L){ const rk=[x.m,x.c,x.r].join("|"); if (!rows.has(rk)) rows.set(rk,{m:x.m,c:x.c,r:x.r,cells:new Map()}); rows.get(rk).cells.set(x.s,{need:x.zakaz,have:x.sklad}) }
+  let need=0, have=0, kam=0, ort=0;
+  for (const x of L){ need+=x.zakaz; have+=x.sklad; const d=x.sklad-x.zakaz; if (d<0) kam+=-d; else ort+=d }
+  const today=todayISO(); let bugun=0;
+  for (const m of moves) if (m.date===today) for (const it of (m.items||[])) bugun+=N(it.q);
+  return {sizes, rows:[...rows.values()], need, have, kam, ort, bugun, models:new Set(L.map(x=>x.m)).size};
+}
+function build(){
+  const out=[];
+  for (const o of S.orders.values()){ if (!shown(o)) continue;
+    const mt=matoOk() ? matoOf(o) : null, ty=tayyorOf(o);
+    if (!mt && !ty) continue; out.push({o, mt, ty}) }
+  const kamOf = r => (r.mt?pct(r.mt.kam,r.mt.need):0) + (r.ty?pct(r.ty.kam,r.ty.need):0);
+  out.sort(HS.sort==="kam" ? (a,b)=>kamOf(b)-kamOf(a)||a.o.code.localeCompare(b.o.code) : (a,b)=>sortKey(b.o).localeCompare(sortKey(a.o))||a.o.code.localeCompare(b.o.code));
+  return out;
+}
+
+/* ---------- katak rangi: kam bo'lgani sari qizilroq ---------- */
+function paint(td, need, have, unit){
+  const d=have-need, eps=unit==="kg"?0.05:0.5;
+  const v = unit==="kg" ? kg(Math.abs(d)) : fmt(Math.abs(d));
+  td.title = T("Kerak")+": "+(unit==="kg"?kg(need):fmt(need))+" · "+T("Bor")+": "+(unit==="kg"?kg(have):fmt(have))+" · "+T("Farq")+": "+(d<0?"−":"+")+v+(need>0?" ("+pct(Math.abs(d),need)+"%)":"");
+  if (need<=0 && have<=eps){ td.textContent=""; return }
+  if (d < -eps){ const p=need>0 ? Math.min(1,-d/need) : 1; const a=Math.round(14+p*76);
+    td.style.background=`color-mix(in srgb, #d93025 ${a}%, transparent)`; td.style.color = a>=48 ? "#fff" : "var(--bad)"; td.style.fontWeight="700"; td.textContent="−"+v; return }
+  if (d > eps){ td.style.background="var(--warn-bg)"; td.style.color="var(--warn)"; td.textContent="+"+v; return }
+  td.style.color="var(--ok)"; td.textContent="✓";
+}
+const cell = (need, have, unit, cls) => { const td=h("td",{class:"n hs-c"+(cls?" "+cls:"")}); paint(td,need,have,unit); return td };
+function legend(unit){
+  return h("div",{class:"hs-leg"}, h("span",{class:"muted"},"Kamomad:"),
+    h("span",{class:"hs-grad"}), h("span",{class:"muted"},"oz → ko'p (zakazning 100% igacha)"),
+    h("span",{class:"hs-sw",style:"background:var(--warn-bg);color:var(--warn)"},"+"), h("span",{class:"muted"},"ortiq"),
+    h("span",{class:"hs-sw",style:"color:var(--ok)"},"✓"), h("span",{class:"muted"},"zakazga teng"),
+    h("span",{class:"muted"}, unit==="kg" ? "· sonlar kg da, kelgan sof mato (brak ayrilgan)" : "· sonlar donada, skladga topshirilgan tayyor mahsulot"));
+}
+function head(o, kam, need, unit, extra){
+  const st=status(o); const p=pct(kam,need);
+  return h("div",{class:"hs-oh"}, h("b",{class:"mono"},o.code), o.brand && h("span",{class:"pill n"},o.brand), h("span",{class:"pill "+st.c},st.t),
+    o.archived && h("span",{class:"pill n"},"Arxiv"), extra||"", h("span",{class:"spacer"}),
+    kam>0 ? h("span",{class:"bad",style:"font-weight:700"}, "Kam: ", unit==="kg"?kg(kam)+" kg":fmt(kam)+" dona", " (", p+"%", ")") : h("span",{class:"ok",style:"font-weight:700"},"Kamomad yo'q"),
+    h("button",{class:"btn quiet small",type:"button",onclick:()=>{ pref.set("view","list"); openDetail(o.id) }},"Ochish"));
+}
+
+/* ---------- ko'rinishlar ---------- */
+function vMato(main, rows){
+  if (!matoOk()){ main.append(h("div",{class:"banner"},"Mato bo'yicha holatni ko'rish uchun \"Mato ombori\" ruxsati kerak.")); return }
+  main.append(legend("kg"));
+  const list=rows.filter(r=>r.mt && (!HS.onlyKam || r.mt.kam>0.05));
+  if (!list.length){ main.append(h("div",{class:"panel"},h("div",{class:"empty"}, HS.onlyKam ? "Mato kamomadi yo'q: hamma zakazlarga ehtiyojicha mato kelgan." : "Mato ehtiyoji kiritilgan zakaz yo'q."))); return }
+  for (const {o,mt} of list){
+    const thr=h("tr",{}, h("th",{},"Rang"), mt.cols.map(([,c])=>h("th",{class:"n"}, h("div",{},c.t), h("small",{class:"muted"}, c.en ? "eni "+c.en : ""))), h("th",{class:"n"},"Jami"));
+    const tb=h("tbody");
+    const colT=new Map();
+    for (const [rk,R] of mt.rows){ let rn=0, rh=0;
+      tb.append(h("tr",{}, h("td",{},rk), mt.cols.map(([ck])=>{ const c=R.get(ck)||{need:0,have:0}; rn+=c.need; rh+=c.have; const t=colT.get(ck)||{need:0,have:0}; t.need+=c.need; t.have+=c.have; colT.set(ck,t); return cell(c.need,c.have,"kg") }), cell(rn,rh,"kg","hs-t"))) }
+    const tf=h("tfoot",{}, h("tr",{}, h("th",{},"Jami"), mt.cols.map(([ck])=>{ const t=colT.get(ck)||{need:0,have:0}; return cell(t.need,t.have,"kg","hs-t") }), cell(mt.need,mt.have,"kg","hs-t")));
+    main.append(h("section",{class:"panel"}, h("div",{class:"ph"}, head(o, mt.kam, mt.need, "kg", h("span",{class:"muted"}, "kerak ", kg(mt.need), " · kelgan ", kg(mt.have), " kg", mt.bugun>0 ? " · bugun +"+kg(mt.bugun) : ""))),
+      h("div",{class:"tbox hs-box"}, h("table",{class:"hs-mx"}, h("thead",{},thr), tb, tf))));
+  }
+}
+function vTayyor(main, rows){
+  main.append(legend("dona"));
+  const list=rows.filter(r=>r.ty && (!HS.onlyKam || r.ty.kam>0));
+  if (!list.length){ main.append(h("div",{class:"panel"},h("div",{class:"empty"}, HS.onlyKam ? "Tayyor mahsulot kamomadi yo'q: hamma zakazlar to'liq skladga topshirilgan." : "Zakaz yo'q."))); return }
+  for (const {o,ty} of list){
+    const multiM=ty.models>1, anyR=ty.rows.some(r=>r.r);
+    const thr=h("tr",{}, multiM && h("th",{},"Model"), h("th",{},"Rang"), anyR && h("th",{},"Rost"), ty.sizes.map(s=>h("th",{class:"n"},s||"—")), h("th",{class:"n"},"Jami"));
+    const tb=h("tbody"); const colT=new Map();
+    for (const R of ty.rows){ let rn=0, rh=0;
+      tb.append(h("tr",{}, multiM && h("td",{},R.m), h("td",{},R.c), anyR && h("td",{class:"muted"},R.r),
+        ty.sizes.map(s=>{ const c=R.cells.get(s)||{need:0,have:0}; rn+=c.need; rh+=c.have; const t=colT.get(s)||{need:0,have:0}; t.need+=c.need; t.have+=c.have; colT.set(s,t); return cell(c.need,c.have,"dona") }),
+        cell(rn,rh,"dona","hs-t"))) }
+    const span=1+(multiM?1:0)+(anyR?1:0);
+    const tf=h("tfoot",{}, h("tr",{}, h("th",{colspan:String(span)},"Jami"), ty.sizes.map(s=>{ const t=colT.get(s)||{need:0,have:0}; return cell(t.need,t.have,"dona","hs-t") }), cell(ty.need,ty.have,"dona","hs-t")));
+    main.append(h("section",{class:"panel"}, h("div",{class:"ph"}, head(o, ty.kam, ty.need, "dona", h("span",{class:"muted"}, "zakaz ", fmt(ty.need), " · skladda ", fmt(ty.have), " dona", ty.bugun ? " · bugun +"+fmt(ty.bugun) : ""))),
+      h("div",{class:"tbox hs-box"}, h("table",{class:"hs-mx"}, h("thead",{},thr), tb, tf))));
+  }
+}
+function vUmumiy(main, rows){
+  const list=rows.filter(r=>!HS.onlyKam || (r.mt&&r.mt.kam>0.05) || (r.ty&&r.ty.kam>0));
+  const mOk=matoOk();
+  if (!list.length){ main.append(h("div",{class:"panel"},h("div",{class:"empty"},"Kamomadli zakaz yo'q."))); return }
+  const go=(o,sub)=>{ HS.sub=sub; pref.set("hs_sub",sub); HS.q=o.code; render(); window.scrollTo(0,0) };
+  const pc=(kam,need,unit)=>{ const td=h("td",{class:"n hs-c"}); paint(td,need,need-kam,unit); td.textContent = kam>0 ? pct(kam,need)+"%" : (need>0?"✓":""); return td };
+  const tb=h("tbody");
+  for (const {o,mt,ty} of list) tb.append(h("tr",{},
+    h("td",{class:"mono"},o.code), h("td",{class:"muted"},o.brand||""), h("td",{}, h("span",{class:"pill "+status(o).c},status(o).t)),
+    mOk && [ h("td",{class:"n"}, mt?kg(mt.need):""), h("td",{class:"n"}, mt?kg(mt.have):""),
+      mt ? h("td",{class:"n click hs-lnk",onclick:()=>go(o,"mato")}, mt.kam>0.05 ? h("b",{class:"bad"},"−"+kg(mt.kam)) : h("span",{class:"ok"},"✓")) : h("td",{}),
+      mt ? pc(mt.kam,mt.need,"kg") : h("td",{}), h("td",{class:"n muted"}, mt&&mt.bugun>0 ? "+"+kg(mt.bugun) : "") ],
+    h("td",{class:"n"}, ty?fmt(ty.need):""), h("td",{class:"n"}, ty?fmt(ty.have):""),
+    ty ? h("td",{class:"n click hs-lnk",onclick:()=>go(o,"tayyor")}, ty.kam>0 ? h("b",{class:"bad"},"−"+fmt(ty.kam)) : h("span",{class:"ok"},"✓")) : h("td",{}),
+    ty ? pc(ty.kam,ty.need,"dona") : h("td",{}), h("td",{class:"n muted"}, ty&&ty.bugun ? "+"+fmt(ty.bugun) : "")));
+  const g1 = mOk ? h("th",{colspan:"5",class:"hs-g"},"Mato, kg") : null;
+  main.append(h("div",{class:"tbox"}, h("table",{class:"hs-sum"}, h("thead",{},
+      h("tr",{}, h("th",{colspan:"3"},""), g1, h("th",{colspan:"5",class:"hs-g"},"Tayyor mahsulot (sklad), dona")),
+      h("tr",{}, h("th",{},"Zakaz"), h("th",{},"Brend"), h("th",{},"Holati"),
+        mOk && ["Kerak","Kelgan","Kam","%","Bugun"].map(x=>h("th",{class:"n"},x)),
+        ["Zakaz","Skladda","Kam","%","Bugun"].map(x=>h("th",{class:"n"},x)))), tb)));
+  main.append(h("p",{class:"muted",style:"margin:0;font-size:12px"},"\"Kam\" ustidagi songa bossangiz, shu zakazning matritsasi ochiladi. \"Bugun\" — bugun kelgan mato va bugun skladga topshirilgan tayyor mahsulot."));
+}
+function excel(rows){
+  if (HS.sub==="mato"){ const out=[]; for (const {o,mt} of rows) if (mt) for (const [rk,R] of mt.rows) for (const [ck,c] of mt.cols){ const x=R.get(ck); if (!x || (x.need<=0 && x.have<=0)) continue; out.push([o.code,rk,c.t,c.en,r1(x.need),r1(x.have),r1(x.have-x.need)]) }
+    return offer(`Mato_holati_${todayISO()}.xlsx`, xlsx("Mato holati",["Zakaz","Rang","Mato turi","Eni","Kerak, kg","Kelgan sof, kg","Farq, kg"],out,[14,18,20,8,11,13,11])) }
+  if (HS.sub==="tayyor"){ const out=[]; for (const {o,ty} of rows) if (ty) for (const R of ty.rows) for (const s of ty.sizes){ const x=R.cells.get(s); if (!x || (x.need<=0 && x.have<=0)) continue; out.push([o.code,R.m,R.c,R.r,s,x.need,x.have,x.have-x.need]) }
+    return offer(`Tayyor_kamomad_${todayISO()}.xlsx`, xlsx("Tayyor mahsulot",["Zakaz","Model","Rang","Rost","Razmer","Zakaz, dona","Skladda, dona","Farq, dona"],out,[14,12,18,8,8,11,12,11])) }
+  const out=rows.map(({o,mt,ty})=>[o.code,o.brand||"",status(o).t, mt?r1(mt.need):"", mt?r1(mt.have):"", mt?r1(-mt.kam):"", ty?ty.need:"", ty?ty.have:"", ty?-ty.kam:""]);
+  return offer(`Zakazlar_holati_${todayISO()}.xlsx`, xlsx("Holat",["Zakaz","Brend","Holati","Mato kerak, kg","Mato kelgan, kg","Mato kam, kg","Zakaz, dona","Skladda, dona","Kam, dona"],out,[14,10,14,12,12,11,11,12,10]));
+}
+
+SITE.views.holat = main => {
+  const d=new Date(HS.at||Date.now()); const at=d.toLocaleDateString("ru-RU")+" "+d.toLocaleTimeString("ru-RU",{hour:"2-digit",minute:"2-digit"});
+  main.append(h("div",{class:"row"}, h("h1",{},"Zakazlar holati"), HS.data && h("span",{class:"muted"}, at, " holatiga"),
+    h("div",{class:"chips",role:"group","aria-label":"Holat bo'limlari"}, SUBS.map(([k,t])=>h("button",{class:"chip",type:"button","aria-pressed":String(HS.sub===k),onclick:()=>{ HS.sub=k; pref.set("hs_sub",k); render() }},t)))));
+  if (!SITE.holatOk()){ main.append(h("div",{class:"banner"},"Bu bo'limga ruxsatingiz yo'q.")); return }
+  if (!HS.busy && (!HS.data || Date.now()-HS.at>3*60e3)) load();
+  if (HS.err) main.append(h("div",{class:"banner"}, HS.err));
+  if (!HS.data){ main.append(h("div",{class:"empty"},"Ma'lumotlar yuklanmoqda…")); return }
+  const rows=build();
+  main.append(h("div",{class:"row"},
+    h("input",{id:"hs_q",type:"search",placeholder:"Qidirish: zakaz kodi, brend, model",value:HS.q,style:"flex:1 1 240px",oninput:e=>{ HS.q=e.target.value; render() }}),
+    h("label",{class:"check",style:"display:flex;gap:6px;align-items:center;font-size:13px"}, h("input",{type:"checkbox",id:"hs_kam",checked:HS.onlyKam,onchange:e=>{ HS.onlyKam=e.target.checked; pref.set("hs_kam",HS.onlyKam?"1":"0"); render() }}), "Faqat kamomadi borlar"),
+    h("label",{class:"check",style:"display:flex;gap:6px;align-items:center;font-size:13px"}, h("input",{type:"checkbox",id:"hs_arch",checked:HS.arch,onchange:e=>{ HS.arch=e.target.checked; render() }}), "Arxivdagilar ham"),
+    h("select",{id:"hs_sort","aria-label":"Tartib",onchange:e=>{ HS.sort=e.target.value; pref.set("hs_sort",HS.sort); render() }},
+      h("option",{value:"kam",selected:HS.sort==="kam"},"Ko'p kamomadlisi avval"), h("option",{value:"new",selected:HS.sort==="new"},"Yangi zakazlar avval")),
+    h("span",{class:"spacer"}),
+    h("button",{class:"btn quiet small",type:"button",disabled:HS.busy,onclick:()=>load()}, HS.busy ? "Yangilanmoqda…" : "Yangilash"),
+    h("button",{class:"btn quiet small",type:"button",onclick:()=>excel(rows)},"Excel")));
+  let mk=0, mz=0, tk=0, tz=0, mb=0, tbg=0; for (const {mt,ty} of rows){ if (mt){ if (mt.kam>0.05){ mk+=mt.kam; mz++ } mb+=mt.bugun } if (ty){ if (ty.kam>0){ tk+=ty.kam; tz++ } tbg+=ty.bugun } }
+  main.append(h("div",{class:"kpis"},
+    h("div",{class:"kpi"},h("span",{},"Zakazlar"),h("b",{},fmt(rows.length))),
+    matoOk() && h("div",{class:"kpi bad"},h("span",{},"Mato kam, kg"),h("b",{},kg(mk))),
+    matoOk() && h("div",{class:"kpi"},h("span",{},"Mato kam zakazlar"),h("b",{},fmt(mz))),
+    h("div",{class:"kpi bad"},h("span",{},"Tayyor mahsulot kam, dona"),h("b",{},fmt(tk))),
+    h("div",{class:"kpi"},h("span",{},"Tayyor kam zakazlar"),h("b",{},fmt(tz))),
+    h("div",{class:"kpi ok"},h("span",{},"Bugun skladga, dona"),h("b",{},fmt(tbg))),
+    matoOk() && h("div",{class:"kpi ok"},h("span",{},"Bugun kelgan mato, kg"),h("b",{},kg(mb)))));
+  ({umumiy:vUmumiy, mato:vMato, tayyor:vTayyor})[HS.sub in {umumiy:1,mato:1,tayyor:1} ? HS.sub : "umumiy"](main, rows);
+};
+
+/* ---------- uslub ---------- */
+{ const st=document.createElement("style"); st.textContent=`
+.hs-oh{display:flex;gap:8px;align-items:center;flex-wrap:wrap;width:100%}
+.hs-box{max-height:none;border:0;border-radius:0 0 6px 6px}
+table.hs-mx th,table.hs-mx td,table.hs-sum th,table.hs-sum td{padding:6px 10px;border-bottom:1px solid var(--line);white-space:nowrap}
+table.hs-mx thead th{position:sticky;top:0;background:var(--head);vertical-align:bottom}
+table.hs-mx td:first-child,table.hs-mx th:first-child{position:sticky;left:0;background:var(--surface);z-index:1}
+table.hs-mx td.hs-c{min-width:58px;border-left:1px solid var(--line)}
+table.hs-mx .hs-t{border-left:2px solid var(--line)}
+table.hs-mx tfoot th,table.hs-mx tfoot td{border-top:2px solid var(--line)}
+table.hs-sum th.hs-g{text-align:center;border-left:2px solid var(--line);background:var(--head)}
+table.hs-sum td.hs-lnk{cursor:pointer;text-decoration:underline dotted}
+.hs-leg{display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-size:12px}
+.hs-grad{display:inline-block;width:120px;height:12px;border-radius:3px;background:linear-gradient(90deg,color-mix(in srgb,#d93025 14%,transparent),#d93025)}
+.hs-sw{display:inline-block;min-width:18px;text-align:center;border-radius:3px;font-weight:700;border:1px solid var(--line)}
+`; document.head.append(st) }
+
+/* ---------- nav ---------- */
+SITE.addHolatNav = () => {
+  const nav=document.querySelector("nav"); if (nav.querySelector('[data-view="holat"]')) return;
+  const b=document.createElement("button"); b.type="button"; b.dataset.view="holat"; b.textContent="Holat"; b.addEventListener("click",()=>setView("holat"));
+  const after=nav.querySelector('[data-view="list"]'); after ? after.after(b) : nav.prepend(b);
+};
+})();
+</script>
 <script>/* ================= PDF ZAKAZ: "Ishlab chiqarish zakazi" PDF'idan zakaz soni va mato ehtiyojini o'qish ================= */
 (function(){
 const G = typeof window!=="undefined" ? window : globalThis;
@@ -3453,7 +3683,7 @@ const PERMS = [
 const SB = window.supabase && CFG.url ? window.supabase.createClient(CFG.url, CFG.key) : null;
 const SITE = window.SITE;
 SITE.sb = SB;
-SITE.viewOk = v => v==="profil" ? true : v==="users" ? SITE.can("users") : v==="tikuv" ? SITE.tkOk() : v==="mato" ? SITE.matoOk() : v==="zaxira" ? SITE.can("*") : true;
+SITE.viewOk = v => v==="profil" ? true : v==="users" ? SITE.can("users") : v==="tikuv" ? SITE.tkOk() : v==="mato" ? SITE.matoOk() : v==="holat" ? SITE.holatOk() : v==="zaxira" ? SITE.can("*") : true;
 const email = login => `${String(login).trim().toLowerCase().replace(/[^a-z0-9._-]/g,"")}@${DOMAIN}`;
 let me=null, profile=null, profiles=new Map(), roles=new Map();
 
@@ -3885,6 +4115,7 @@ function addNav(){
   const nav=document.querySelector("nav");
   if (SITE.addTikuvNav) SITE.addTikuvNav();
   if (SITE.addMatoNav) SITE.addMatoNav();
+  if (SITE.addHolatNav) SITE.addHolatNav();
   if (!nav.querySelector('[data-view="users"]')){
     for (const [v,t] of [["zaxira","Zaxira"],["users","Xodimlar"],["profil", profile ? (profile.name||profile.login) : "Profil"]]){
       const b=document.createElement("button"); b.type="button"; b.dataset.view=v; b.textContent=t; b.addEventListener("click",()=>setView(v)); nav.append(b) }
