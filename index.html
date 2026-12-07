@@ -1262,13 +1262,21 @@ async function bxSync(brand){
     const snap=await S.db.collection(`orders/${o.id}/moves`).get(); const moves=snap.docs.map(d=>({id:d.id,...d.data()}));
     for (const r of skRows(o,moves).rows){ const n=Number(r.no); if (!r.ship && Number.isInteger(n) && n>0) nos.add(n) } }
   if (nos.size) await bxRpc("box_reserve",{p_brand:brand, p_nos:[...nos]});
-  S.bxReady[brand]=true; return nos.size;
+  S.bxReady[brand]=true; S.bxWh=S.bxWh||{}; S.bxWh[brand]=nos; return nos.size;
+}
+// omborda yo'q (furaga ketgan yoki o'chirilgan) korobkalarning band bo'lib qolgan raqamlarini bo'shatish
+async function bxCleanup(brand){
+  const wh=(S.bxWh&&S.bxWh[brand])||new Set();
+  const {data,error}=await BX().from("box_nums").select("no").eq("brand",brand).is("shipped_at",null); if (error) throw error;
+  const stale=[...new Set((data||[]).map(r=>Number(r.no)).filter(n=>n>0 && !wh.has(n)))];
+  for (let i=0;i<stale.length;i+=500) await bxRpc("box_free",{p_brand:brand, p_nos:stale.slice(i,i+500)});
+  return stale.length;
 }
 async function bxEnsure(brand){ if (S.bxReady[brand]) return; const {data,error}=await BX().from("box_counters").select("brand").eq("brand",brand).maybeSingle(); if (error) throw error; if (!data) await bxSync(brand); S.bxReady[brand]=true }
 async function bxSetStart(brand, start){
   const n=Math.max(1,Math.round(Number(start)||1));
-  try{ toast("Ombordagi korobkalar tekshirilmoqda…"); const k=await bxSync(brand); await bxRpc("box_set_start",{p_brand:brand, p_start:n}); delete S.bxPeek[brand];
-    toast(`${bxKeyName(brand)}: sanoq ${n} dan boshlanadi${k?`, omborda turgan ${k} ta raqam o'tkazib yuboriladi`:""}`); render() }
+  try{ toast("Ombordagi korobkalar tekshirilmoqda…"); const k=await bxSync(brand); const fr=await bxCleanup(brand); await bxRpc("box_set_start",{p_brand:brand, p_start:n}); delete S.bxPeek[brand];
+    toast(`${bxKeyName(brand)}: sanoq ${n} dan boshlanadi${k?`, omborda turgan ${k} ta raqam o'tkazib yuboriladi`:""}${fr?` (omborda yo'q ${fr} ta korobka raqami bo'shatildi)`:""}`); render() }
   catch(e){ toast(bxMissing(e) ? "Bazaga korobka.sql hali qo'shilmagan (Supabase → SQL Editor'da bir marta ishga tushiring)." : dbErr(e), true) }
 }
 async function bxFree(rows){ if (!BX()) return; const g=new Map(); for (const r of rows) if (r.bn && Number(r.no)>0){ if (!g.has(r.bn)) g.set(r.bn,new Set()); g.get(r.bn).add(Number(r.no)) }
