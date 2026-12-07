@@ -1401,8 +1401,10 @@ function skRows(o, moves){
 }
 const lineSt = x => !x.zakaz ? {t:"Zakazda yo'q",c:"bad",k:"no"} : x.sklad>x.zakaz ? {t:"Ortiq +"+fmt(x.sklad-x.zakaz),c:"warn",k:"over"} : x.sklad<x.zakaz ? {t:"Kam "+fmt(x.zakaz-x.sklad),c:"low",k:"low"} : {t:"Tayyor",c:"ok",k:"ok"};
 function renderSklad(main){
-  const K=skState(); skSync();
-  const all=Array.from(S.orders.values()).filter(o=>!o.matoOnly).sort((a,b)=>sortKey(b).localeCompare(sortKey(a))||a.code.localeCompare(b.code));
+  const K=skState();
+  { let ch=false; for (const id of [...K.sel]){ const o=S.orders.get(id); if (o && o.archived){ K.sel.delete(id); ch=true } } if (ch) skSave() }
+  skSync();
+  const all=Array.from(S.orders.values()).filter(o=>!o.matoOnly && !o.archived).sort((a,b)=>sortKey(b).localeCompare(sortKey(a))||a.code.localeCompare(b.code));
   main.append(h("div",{class:"row"}, h("h1",{},"Sklad"), h("span",{class:"muted"},"Skladga topshirilgan mahsulot, zakaz bilan solishtirib")));
   // order picker
   const oq=K.oq.trim().toLowerCase();
